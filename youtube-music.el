@@ -218,9 +218,12 @@ category), instantly and without another request."
 (defvar youtube-music--ipc-buffer ""
   "Accumulator for partial IPC messages received from mpv.")
 
-(defvar youtube-music--state
+(defun youtube-music--fresh-state ()
+  "Return the playback state of a player with nothing loaded."
   (list :title nil :pause t :time-pos 0 :duration 0 :playlist-pos -1
-        :path nil :loop-file "no" :loop-playlist "no")
+        :path nil :loop-file "no" :loop-playlist "no"))
+
+(defvar youtube-music--state (youtube-music--fresh-state)
   "Cached playback state, refreshed by mpv property events.")
 
 (defvar youtube-music--shuffled-p nil
@@ -256,7 +259,7 @@ populated; see `youtube-music--populate-liked-set'.")
 (defvar youtube-music--disliked-set (make-hash-table :test 'equal)
   "Hash-set of videoIds the user disliked in the current session.
 We cannot query the server for disliked tracks the way we do for
-liked ones, so this is session-local.  Cleared on quit/logout.")
+liked ones, so this is session-local.  Cleared on quit and logout.")
 
 (defvar youtube-music--auth-state 'unknown
   "Server-reported auth state: `logged-in', `logged-out', or `unknown'.
@@ -302,25 +305,38 @@ Clears the cached paths so a fresh directory is minted next start."
   "Return non-nil when the IPC connection to mpv is open."
   (and youtube-music--ipc-process (process-live-p youtube-music--ipc-process)))
 
-(defun youtube-music--mpv-sentinel (_proc event)
-  "Process sentinel for the mpv subprocess.
+(defun youtube-music--clear-ratings ()
+  "Forget every cached like and dislike."
+  (setq youtube-music--liked-set nil)
+  (clrhash youtube-music--pending-ratings)
+  (clrhash youtube-music--disliked-set))
+
+(defun youtube-music--reset-player ()
+  "Forget everything about the mpv session that just ended.
+Clears the process handles, the cached playback state and queue,
+callbacks still waiting on an IPC reply, and the socket directory,
+then updates the mode line."
+  (setq youtube-music--mpv-process nil
+        youtube-music--ipc-process nil
+        youtube-music--state (youtube-music--fresh-state)
+        youtube-music--playlist-cache nil
+        youtube-music--shuffled-p nil)
+  (clrhash youtube-music--pending-requests)
+  (clrhash youtube-music--track-meta)
+  (youtube-music--clear-ratings)
+  (youtube-music--cleanup-socket)
+  (youtube-music--refresh-modeline))
+
+(defun youtube-music--mpv-sentinel (proc event)
+  "Process sentinel for the mpv subprocess PROC.
 EVENT is the `process-status' string supplied by Emacs.  When it
 indicates that mpv has exited, reset cached state and clear the
-mode-line indicator."
-  (when (string-match-p
-         "\\(exited\\|finished\\|killed\\|signal\\|deleted\\)" event)
-    (setq youtube-music--mpv-process nil
-          youtube-music--ipc-process nil
-          youtube-music--state (list :title nil :pause t :time-pos 0
-                                      :duration 0 :playlist-pos -1 :path nil)
-          youtube-music--playlist-cache nil)
-    (clrhash youtube-music--track-meta)
-    (setq youtube-music--liked-set nil
-          youtube-music--shuffled-p nil)
-    (clrhash youtube-music--pending-ratings)
-    (clrhash youtube-music--disliked-set)
-    (youtube-music--cleanup-socket)
-    (youtube-music--refresh-modeline)
+mode-line indicator.  An exit report for a process that has since
+been replaced by a new one is ignored."
+  (when (and (string-match-p
+              "\\(exited\\|finished\\|killed\\|signal\\|deleted\\)" event)
+             (memq youtube-music--mpv-process (list nil proc)))
+    (youtube-music--reset-player)
     (youtube-music--rerender)))
 
 (defun youtube-music--mpris-script-path ()
@@ -453,35 +469,38 @@ EVENT is the `process-status' string supplied by Emacs."
            for i from 1
            do (youtube-music--send `("observe_property" ,i ,prop))))
 
+(defconst youtube-music--property-state-keys
+  '(("pause"         . :pause)
+    ("media-title"   . :title)
+    ("time-pos"      . :time-pos)
+    ("duration"      . :duration)
+    ("playlist-pos"  . :playlist-pos)
+    ("path"          . :path)
+    ("loop-file"     . :loop-file)
+    ("loop-playlist" . :loop-playlist))
+  "Map of mpv property names to their key in `youtube-music--state'.")
+
+(defun youtube-music--normalize-property (name data)
+  "Return DATA, the value of mpv property NAME, in the form we cache."
+  (pcase name
+    ("pause" (eq data t))
+    ((or "time-pos" "duration") (or data 0))
+    ("playlist-pos" (or data -1))
+    ;; mpv reports a loop as a count, "inf" or "yes"; we only care
+    ;; whether it is on.
+    ((or "loop-file" "loop-playlist")
+     (if (or (numberp data) (member data '("inf" "yes"))) "inf" "no"))
+    (_ data)))
+
 (defun youtube-music--apply-property (name data)
   "Update cached state for the mpv property NAME with DATA."
-  (pcase name
-    ("pause"        (setq youtube-music--state
-                          (plist-put youtube-music--state :pause (eq data t))))
-    ("media-title"  (setq youtube-music--state
-                          (plist-put youtube-music--state :title data)))
-    ("time-pos"     (setq youtube-music--state
-                          (plist-put youtube-music--state :time-pos (or data 0))))
-    ("duration"     (setq youtube-music--state
-                          (plist-put youtube-music--state :duration (or data 0))))
-    ("playlist-pos" (setq youtube-music--state
-                          (plist-put youtube-music--state :playlist-pos (or data -1))))
-    ("playlist"     (setq youtube-music--playlist-cache
-                          (when (sequencep data) (append data nil))))
-    ("path"         (setq youtube-music--state
-                          (plist-put youtube-music--state :path data)))
-    ("loop-file"     (setq youtube-music--state
-                           (plist-put youtube-music--state :loop-file
-                                      (if (or (numberp data)
-                                              (and (stringp data)
-                                                   (member data '("inf" "yes"))))
-                                          "inf" "no"))))
-    ("loop-playlist" (setq youtube-music--state
-                           (plist-put youtube-music--state :loop-playlist
-                                      (if (or (numberp data)
-                                              (and (stringp data)
-                                                   (member data '("inf" "yes"))))
-                                          "inf" "no")))))
+  (if (equal name "playlist")
+      (setq youtube-music--playlist-cache
+            (when (sequencep data) (append data nil)))
+    (when-let* ((key (cdr (assoc name youtube-music--property-state-keys))))
+      (setq youtube-music--state
+            (plist-put youtube-music--state key
+                       (youtube-music--normalize-property name data)))))
   (youtube-music--refresh-modeline)
   ;; Time/pause ticks affect only the Now Playing block.  Updating just
   ;; that region (instead of erasing and rebuilding the whole buffer
@@ -881,7 +900,6 @@ Distinguishes three states:
 
 ;;;; Commands acting on the status buffer
 
-;;;###autoload
 (defun youtube-music-play-at-point ()
   "Play the playlist entry at point."
   (interactive)
@@ -900,7 +918,6 @@ Distinguishes three states:
       (user-error "No playing track in the queue"))
     (goto-char pos)))
 
-;;;###autoload
 (defun youtube-music-remove-at-point ()
   "Remove the playlist entry at point.
 On the Now Playing line, stop playback instead."
@@ -918,6 +935,7 @@ On the Now Playing line, stop playback instead."
 (defun youtube-music-play-url (url)
   "Replace the current playlist with URL and start playing it."
   (interactive "sYouTube URL: ")
+  (setq youtube-music--shuffled-p nil)
   (youtube-music--send `("loadfile" ,url "replace")))
 
 ;;;###autoload
@@ -1098,18 +1116,7 @@ mpris module, etc.) stop seeing a YouTube Music player.  Use
     (delete-process youtube-music--ipc-process))
   (when (youtube-music--mpv-running-p)
     (delete-process youtube-music--mpv-process))
-  (setq youtube-music--ipc-process nil
-        youtube-music--mpv-process nil
-        youtube-music--mode-line-string ""
-        youtube-music--state (list :title nil :pause t :time-pos 0
-                                    :duration 0 :playlist-pos -1 :path nil)
-        youtube-music--playlist-cache nil)
-  (clrhash youtube-music--track-meta)
-  (setq youtube-music--liked-set nil)
-  (clrhash youtube-music--pending-ratings)
-  (clrhash youtube-music--disliked-set)
-  (youtube-music--cleanup-socket)
-  (force-mode-line-update t)
+  (youtube-music--reset-player)
   (when-let* ((win (get-buffer-window youtube-music-buffer-name t)))
     (quit-window nil win)))
 
@@ -1251,15 +1258,9 @@ none, falls back to the manual paste flow."
      ((not (youtube-music--extract-sapisid cookie))
       (user-error "Pasted text has no SAPISID=... entry; copy a fresh cookie"))
      (t
-      (youtube-music--credentials-save (list :cookie cookie))
-      (setq youtube-music--cookie cookie
-            youtube-music--sapisid (youtube-music--extract-sapisid cookie)
-            youtube-music--account-name nil)
-      (youtube-music-fetch-account-info)
-      (youtube-music--rerender)
-      (message "youtube-music: logged in (cookie saved to %s)"
-               youtube-music-credentials-file)
-      (kill-buffer (current-buffer))))))
+      (let ((buf (current-buffer)))
+        (youtube-music--apply-cookie cookie "pasted cookie")
+        (kill-buffer buf))))))
 
 (defun youtube-music-login-cancel ()
   "Cancel the login and discard the buffer."
@@ -1326,6 +1327,7 @@ Deletes `youtube-music-credentials-file' and clears in-memory cookie."
         youtube-music--auth-state 'logged-out
         youtube-music--account-name nil
         youtube-music--auto-refresh-attempted nil)
+  (youtube-music--clear-ratings)
   (youtube-music--rerender)
   (message "youtube-music: logged out"))
 
@@ -1513,10 +1515,10 @@ their prefix: landing in an hour-long podcast is worth flagging."
 
 (defun youtube-music--parse-search-item (item)
   "Parse search-result ITEM into a plist tagged with a :kind.
-Albums, playlists, and artists yield (:kind album|playlist|artist
-:browse-id ...); anything with a videoId falls back to (:kind song
-:video-id ...).  All carry :title and :subtitle.  Returns nil for
-shapes we cannot play."
+Albums and playlists yield (:kind album|playlist :browse-id ...);
+anything with a videoId falls back to (:kind song :video-id ...).
+All carry :title and :subtitle.  Returns nil for shapes we cannot
+play."
   (when-let* ((mrli (plist-get item :musicResponsiveListItemRenderer)))
     (let* ((browse-id (youtube-music--get-in
                        mrli [:navigationEndpoint :browseEndpoint :browseId]))
@@ -1598,10 +1600,8 @@ search prompt yields previous queries, never result labels.")
 When WITH-KIND is non-nil the item's kind leads the label
 \(\"Artist: ...\"), so mixed-kind lists say up front what pressing
 RET will do."
-  (let* ((title (plist-get item :title))
-         (sub (or (plist-get item :subtitle) ""))
-         (base (if (string-empty-p sub) title
-                 (format "%s — %s" title sub))))
+  (let ((base (youtube-music--join-title (plist-get item :title)
+                                         (plist-get item :subtitle))))
     (if with-kind
         (format "%s: %s"
                 (capitalize (symbol-name (plist-get item :kind)))
@@ -1947,21 +1947,29 @@ Handles `watch?v=<id>', `/shorts/<id>', and `youtu.be/<id>' shapes."
                        :subtitle (plist-get tr :subtitle))
                  youtube-music--track-meta)))))
 
+(defun youtube-music--join-title (title subtitle)
+  "Return \"TITLE — SUBTITLE\", or just TITLE when SUBTITLE is empty."
+  (if (and subtitle (not (string-empty-p subtitle)))
+      (format "%s — %s" title subtitle)
+    title))
+
+(defun youtube-music--display-title-from-vid (vid)
+  "Return the cached \"Title — Subtitle\" for VID, or nil."
+  (when-let* ((meta (and vid (gethash vid youtube-music--track-meta)))
+              (title (plist-get meta :title)))
+    (youtube-music--join-title title (plist-get meta :subtitle))))
+
 (defun youtube-music--display-title-for (url-or-path mpv-title)
   "Pick the best display string for a track.
 URL-OR-PATH is the queued URL; MPV-TITLE is mpv's `media-title'.
 Falls back to URL-OR-PATH if neither yields anything useful."
-  (let* ((vid (youtube-music--video-id-from-url url-or-path))
-         (meta (and vid (gethash vid youtube-music--track-meta))))
-    (cond
-     (meta (let ((sub (plist-get meta :subtitle)))
-             (if (and sub (> (length sub) 0))
-                 (format "%s — %s" (plist-get meta :title) sub)
-               (plist-get meta :title))))
-     ((and mpv-title (> (length mpv-title) 0)
-           (not (equal mpv-title url-or-path)))
-      mpv-title)
-     (t (or url-or-path "")))))
+  (cond
+   ((youtube-music--display-title-from-vid
+     (youtube-music--video-id-from-url url-or-path)))
+   ((and mpv-title (> (length mpv-title) 0)
+         (not (equal mpv-title url-or-path)))
+    mpv-title)
+   (t (or url-or-path ""))))
 
 (defun youtube-music--play-tracks (tracks &optional enqueue)
   "Hand TRACKS (list of result plists) to mpv.
@@ -2051,7 +2059,6 @@ auto-refresh from the browser before settling on that state."
           (youtube-music--rerender)))))
   response)
 
-;;;###autoload
 (defun youtube-music-fetch-account-info ()
   "Fetch the user's account display name in the background.
 Also conclusively flips `youtube-music--auth-state' based on
@@ -2118,8 +2125,8 @@ the user knows something is happening."
   "Return non-nil if RESPONSE was served as anonymous."
   (equal (youtube-music--logged-in-flag response) "0"))
 
-(defun youtube-music--warn-stale-cookie ()
-  "Update auth state to logged-out (the buffer reflects the change)."
+(defun youtube-music--mark-logged-out ()
+  "Set the auth state to logged-out and redraw the status buffer."
   (setq youtube-music--auth-state 'logged-out)
   (youtube-music--rerender))
 
@@ -2135,7 +2142,7 @@ can suppress its own \"no results\" message."
      (lambda (response)
        (cond
         ((youtube-music--sign-in-required-p response)
-         (youtube-music--warn-stale-cookie)
+         (youtube-music--mark-logged-out)
          (funcall on-done 'auth-failed))
         (t
          (let ((tracks (youtube-music--parse-track-shelf response))
@@ -2143,7 +2150,6 @@ can suppress its own \"no results\" message."
            (youtube-music--fetch-all-tracks
             "browse" body token tracks on-done))))))))
 
-;;;###autoload
 (defun youtube-music-debug-browse (browse-id)
   "Fetch BROWSE-ID and dump the response shape to `*youtube-music-debug*'.
 Useful for diagnosing parser misses; share the output with the
@@ -2246,7 +2252,7 @@ This is what powers the thumbs-up indicator on tracks."
    (lambda (response)
      (cond
       ((youtube-music--sign-in-required-p response)
-       (youtube-music--warn-stale-cookie))
+       (youtube-music--mark-logged-out))
       (t
        (let ((entries (youtube-music--parse-playlist-shelf response)))
          (cond
@@ -2354,7 +2360,7 @@ Pick a shelf, then pick an item to play."
    (lambda (response)
      (cond
       ((youtube-music--sign-in-required-p response)
-       (youtube-music--warn-stale-cookie))
+       (youtube-music--mark-logged-out))
       (t (let ((shelves (youtube-music--parse-home response)))
            (if (null shelves)
                (message "youtube-music: no home shelves")
@@ -2394,14 +2400,6 @@ Otherwise, return whatever is currently playing."
            (plist-get (nth idx youtube-music--playlist-cache) :filename))))
       (youtube-music--current-video-id)))
 
-(defun youtube-music--display-title-from-vid (vid)
-  "Return the cached \"Title — Subtitle\" for VID, or nil."
-  (when-let* ((meta (gethash vid youtube-music--track-meta)))
-    (let ((sub (plist-get meta :subtitle)))
-      (if (and sub (not (string-empty-p sub)))
-          (format "%s — %s" (plist-get meta :title) sub)
-        (plist-get meta :title)))))
-
 (defun youtube-music--update-rating-state (vid new-state)
   "Update liked-set and disliked-set for VID moving to NEW-STATE.
 NEW-STATE is one of `like', `dislike', `none'."
@@ -2427,12 +2425,21 @@ track at point in the queue, or the currently playing track."
       (youtube-music--youtubei-post
        endpoint
        `((target . ((videoId . ,vid))))
-       (lambda (_response)
-         (youtube-music--update-rating-state vid new-state)
-         (youtube-music--rerender)
-         (message "youtube-music: %sd \"%s\""
-                  verb
-                  (or (youtube-music--display-title-from-vid vid) vid))))))))
+       (lambda (response)
+         (let ((title (or (youtube-music--display-title-from-vid vid) vid)))
+           (cond
+            ((youtube-music--sign-in-required-p response)
+             (youtube-music--mark-logged-out)
+             (message "youtube-music: could not %s \"%s\": not signed in"
+                      verb title))
+            ;; No body at all (HTTP or parse failure, already reported)
+            ;; or an API error object.
+            ((or (null response) (plist-get response :error))
+             (message "youtube-music: could not %s \"%s\"" verb title))
+            (t
+             (youtube-music--update-rating-state vid new-state)
+             (youtube-music--rerender)
+             (message "youtube-music: %sd \"%s\"" verb title))))))))))
 
 ;;;###autoload
 (defun youtube-music-like ()
