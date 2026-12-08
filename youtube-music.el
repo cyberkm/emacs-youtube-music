@@ -1987,6 +1987,27 @@ non-nil."
                         (first "replace")
                         (t "append"))))))
 
+(defun youtube-music--play-tracks-keeping-current (tracks)
+  "Replace the queue with TRACKS without interrupting the playing track.
+When the track that is playing is itself one of TRACKS -- a radio
+lists its seed song first -- reloading it would restart it.  Keep
+it playing instead: drop the rest of the queue and append the
+other TRACKS after it.  Otherwise behave like
+`youtube-music--play-tracks'."
+  (let* ((pos (plist-get youtube-music--state :playlist-pos))
+         (cur (and (integerp pos) (>= pos 0)
+                   (youtube-music--current-video-id)))
+         (others (and cur
+                      (cl-remove cur tracks :test #'equal
+                                 :key (lambda (tr) (plist-get tr :video-id))))))
+    (if (or (null cur) (= (length others) (length tracks)))
+        (youtube-music--play-tracks tracks)
+      (youtube-music--remember-tracks tracks)
+      (setq youtube-music--shuffled-p nil)
+      ;; `playlist-clear' removes every entry except the playing one.
+      (youtube-music--send '("playlist-clear"))
+      (youtube-music--play-tracks others t))))
+
 (defun youtube-music--play-playlist-by-browse-id (browse-id &optional enqueue)
   "Queue the playlist / mix / album referenced by BROWSE-ID.
 Replaces the current queue, or appends when ENQUEUE is non-nil.
@@ -2543,7 +2564,9 @@ Replaces the current queue, or appends when ENQUEUE is non-nil."
         ((null tracks)
          (message "youtube-music: no radio tracks returned"))
         (t
-         (youtube-music--play-tracks tracks enqueue)
+         (if enqueue
+             (youtube-music--play-tracks tracks t)
+           (youtube-music--play-tracks-keeping-current tracks))
          (message "youtube-music: radio %s (%d tracks)"
                   (if enqueue "appended" "queued")
                   (length tracks))))))))
