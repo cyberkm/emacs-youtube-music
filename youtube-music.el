@@ -245,6 +245,14 @@ before metadata is resolved.")
 Nil until populated.  Use `youtube-music-refresh-liked-set' to
 fetch (or play your liked songs, which seeds it as a side effect).")
 
+(defvar youtube-music--pending-ratings (make-hash-table :test 'equal)
+  "Ratings made since the liked set was last populated.
+Maps videoId to (STATE . TIME): STATE is `like' or `none', TIME
+the `float-time' of the rating.  They take precedence over
+`youtube-music--liked-set', which may not be loaded yet or may be
+mid-refresh when a track is rated.  Emptied whenever that set is
+populated; see `youtube-music--populate-liked-set'.")
+
 (defvar youtube-music--disliked-set (make-hash-table :test 'equal)
   "Hash-set of videoIds the user disliked in the current session.
 We cannot query the server for disliked tracks the way we do for
@@ -309,6 +317,7 @@ mode-line indicator."
     (clrhash youtube-music--track-meta)
     (setq youtube-music--liked-set nil
           youtube-music--shuffled-p nil)
+    (clrhash youtube-music--pending-ratings)
     (clrhash youtube-music--disliked-set)
     (youtube-music--cleanup-socket)
     (youtube-music--refresh-modeline)
@@ -482,7 +491,7 @@ EVENT is the `process-status' string supplied by Emacs."
     ((or "time-pos" "duration" "pause" "media-title"
          "loop-file" "loop-playlist")
      (youtube-music--update-now-playing))
-    (_ (youtube-music--rerender))))
+    (_ (youtube-music--schedule-rerender))))
 
 ;;;; Mode line
 
@@ -546,6 +555,8 @@ EVENT is the `process-status' string supplied by Emacs."
   "L"   #'youtube-music-show-log
   "+"   #'youtube-music-like
   "-"   #'youtube-music-dislike
+  "="   #'youtube-music-unrate
+  "."   #'youtube-music-goto-current
   "z"   #'youtube-music-toggle-shuffle
   "r"   #'youtube-music-cycle-repeat
   "R"   #'youtube-music-radio)
@@ -555,7 +566,38 @@ EVENT is the `process-status' string supplied by Emacs."
 \\{youtube-music-mode-map}"
   (setq-local revert-buffer-function
               (lambda (&rest _) (youtube-music-refresh)))
-  (setq-local truncate-lines t))
+  (setq-local truncate-lines t)
+  (add-hook 'eldoc-documentation-functions
+            #'youtube-music--eldoc-function nil t))
+
+(defun youtube-music--eldoc-key (command)
+  "Return the key bound to COMMAND in the status buffer, highlighted."
+  (propertize (key-description
+               (where-is-internal command youtube-music-mode-map t))
+              'face 'help-key-binding))
+
+(defun youtube-music--eldoc-function (&rest _)
+  "Describe what can be done with the track at point.
+Used as an `eldoc-documentation-functions' entry, so the hint
+shows up in the echo area when point rests on a queue entry or
+on the Now Playing block."
+  (let* ((key #'youtube-music--eldoc-key)
+         (queue-p (get-text-property (point) 'youtube-music-playlist-index))
+         (playing-p (and (get-text-property (point) 'youtube-music-now-playing)
+                         (not (youtube-music--no-track-p)))))
+    (when (or queue-p playing-p)
+      (concat
+       (and queue-p
+            (format "%s play  " (funcall key #'youtube-music-play-at-point)))
+       (format "%s radio of similar (%s %s to enqueue)  %s/%s/%s like/dislike/unrate  %s %s"
+               (funcall key #'youtube-music-radio)
+               (propertize "C-u" 'face 'help-key-binding)
+               (funcall key #'youtube-music-radio)
+               (funcall key #'youtube-music-like)
+               (funcall key #'youtube-music-dislike)
+               (funcall key #'youtube-music-unrate)
+               (funcall key #'youtube-music-remove-at-point)
+               (if queue-p "remove" "stop"))))))
 
 (defun youtube-music--status-buffer ()
   "Return the status buffer, creating it in `youtube-music-mode' if needed."
@@ -588,18 +630,40 @@ EVENT is the `process-status' string supplied by Emacs."
           (when (sequencep data) (append data nil))))
   (youtube-music--rerender))
 
+(defvar youtube-music--rerender-timer nil
+  "Pending timer for a coalesced full redraw, or nil.")
+
+(defun youtube-music--schedule-rerender ()
+  "Redraw the status buffer the next time timers run.
+A track change makes mpv report several properties in a row
+\(`playlist-pos', `playlist', `path'); this folds the redraws they
+each ask for into one."
+  (unless youtube-music--rerender-timer
+    (setq youtube-music--rerender-timer
+          (run-with-timer 0 nil #'youtube-music--rerender))))
+
 (defun youtube-music--rerender ()
   "Redraw the status buffer if it exists, preserving point and scroll."
+  (when youtube-music--rerender-timer
+    (cancel-timer youtube-music--rerender-timer)
+    (setq youtube-music--rerender-timer nil))
   (when-let* ((buf (get-buffer youtube-music-buffer-name)))
     (with-current-buffer buf
       (let* ((inhibit-read-only t)
              (line (line-number-at-pos))
              (col (current-column))
              ;; Capture window-start per window so the view doesn't
-             ;; snap to the top on every property tick.
+             ;; snap to the top on every property tick, and
+             ;; window-point too: erasing the buffer collapses it to
+             ;; the top in every window that isn't selected.
              (window-states
               (mapcar (lambda (w)
-                        (cons w (line-number-at-pos (window-start w))))
+                        (list w
+                              (line-number-at-pos (window-start w))
+                              (line-number-at-pos (window-point w))
+                              (save-excursion
+                                (goto-char (window-point w))
+                                (current-column))))
                       (get-buffer-window-list buf nil t))))
         (erase-buffer)
         (youtube-music--render-now-playing)
@@ -611,8 +675,7 @@ EVENT is the `process-status' string supplied by Emacs."
         (forward-line (1- line))
         (move-to-column col)
         (dolist (ws window-states)
-          (let ((w (car ws))
-                (start-line (cdr ws)))
+          (pcase-let ((`(,w ,start-line ,point-line ,point-col) ws))
             (when (window-live-p w)
               (set-window-start
                w
@@ -620,7 +683,14 @@ EVENT is the `process-status' string supplied by Emacs."
                  (goto-char (point-min))
                  (forward-line (1- start-line))
                  (point))
-               t))))))))
+               t)
+              (set-window-point
+               w
+               (save-excursion
+                 (goto-char (point-min))
+                 (forward-line (1- point-line))
+                 (move-to-column point-col)
+                 (point))))))))))
 
 (defun youtube-music--insert-heading (text)
   "Insert TEXT as a section heading."
@@ -684,11 +754,45 @@ Falls back to a full rerender if the tagged region is missing
             (let* ((inhibit-read-only t)
                    (end (or (text-property-not-all
                              beg (point-max) 'youtube-music-now-playing t)
-                            (point-max))))
+                            (point-max)))
+                   ;; Positions inside the block (or right at its end)
+                   ;; collapse to BEG when the block is deleted, which
+                   ;; would yank the cursor back up on every tick.
+                   ;; Remember them relative to the block instead.
+                   (capture
+                    (lambda (pos)
+                      (cond ((or (< pos beg) (> pos end)) nil)
+                            ((= pos end) 'end)
+                            (t (save-excursion
+                                 (goto-char pos)
+                                 (cons (count-lines beg (pos-bol))
+                                       (current-column)))))))
+                   (point-state (funcall capture (point)))
+                   (window-states
+                    (mapcar (lambda (w)
+                              (cons w (funcall capture (window-point w))))
+                            (get-buffer-window-list buf nil t)))
+                   new-end
+                   (restore
+                    (lambda (state)
+                      (if (eq state 'end)
+                          new-end
+                        (save-excursion
+                          (goto-char beg)
+                          (forward-line (car state))
+                          (move-to-column (cdr state))
+                          (min (point) new-end))))))
               (save-excursion
                 (delete-region beg end)
                 (goto-char beg)
-                (youtube-music--insert-now-playing-body))))))))
+                (youtube-music--insert-now-playing-body)
+                (setq new-end (point)))
+              (when point-state
+                (goto-char (funcall restore point-state)))
+              (dolist (ws window-states)
+                (when (and (cdr ws) (window-live-p (car ws)))
+                  (set-window-point (car ws)
+                                    (funcall restore (cdr ws)))))))))))
 
 (defun youtube-music--render-queue ()
   "Render the queue section.
@@ -770,7 +874,9 @@ Distinguishes three states:
 (defun youtube-music--render-help ()
   "Render the in-buffer help line."
   (insert (propertize
-           "  ? menu   SPC pause  n next  p prev  x stop  f/b seek    g refresh  q bury  Q quit\n"
+           (concat
+            "  ? menu   SPC pause  n next  p prev  x stop  f/b seek    g refresh  q bury  Q quit\n"
+            "  On a track:  RET play  k remove  R radio  +/-/= like/dislike/unrate  . go to playing\n")
            'face 'youtube-music-help)))
 
 ;;;; Commands acting on the status buffer
@@ -782,6 +888,17 @@ Distinguishes three states:
   (let ((idx (get-text-property (point) 'youtube-music-playlist-index)))
     (if idx (youtube-music--send `("playlist-play-index" ,idx))
       (user-error "No track at point"))))
+
+(defun youtube-music-goto-current ()
+  "Move point to the currently playing track in the queue."
+  (interactive nil youtube-music-mode)
+  (let* ((cur (plist-get youtube-music--state :playlist-pos))
+         (pos (and (integerp cur) (>= cur 0)
+                   (text-property-any (point-min) (point-max)
+                                      'youtube-music-playlist-index cur))))
+    (unless pos
+      (user-error "No playing track in the queue"))
+    (goto-char pos)))
 
 ;;;###autoload
 (defun youtube-music-remove-at-point ()
@@ -989,6 +1106,7 @@ mpris module, etc.) stop seeing a YouTube Music player.  Use
         youtube-music--playlist-cache nil)
   (clrhash youtube-music--track-meta)
   (setq youtube-music--liked-set nil)
+  (clrhash youtube-music--pending-ratings)
   (clrhash youtube-music--disliked-set)
   (youtube-music--cleanup-socket)
   (force-mode-line-update t)
@@ -1878,12 +1996,22 @@ Liked Music) to yt-dlp doesn't reliably expand them."
          (message "youtube-music: %s %d tracks"
                   (if enqueue "appended" "queued") (length tracks)))))))
 
-(defun youtube-music--populate-liked-set (tracks)
-  "Replace `youtube-music--liked-set' with the videoIds from TRACKS."
+(defun youtube-music--populate-liked-set (tracks &optional since)
+  "Replace `youtube-music--liked-set' with the videoIds from TRACKS.
+SINCE is the `float-time' at which TRACKS were requested.  Ratings
+made after that are missing from TRACKS, so they are re-applied on
+top; older ones are already reflected in it and are dropped."
   (setq youtube-music--liked-set (make-hash-table :test 'equal))
   (dolist (tr tracks)
     (when-let* ((vid (plist-get tr :video-id)))
-      (puthash vid t youtube-music--liked-set))))
+      (puthash vid t youtube-music--liked-set)))
+  (maphash (lambda (vid rating)
+             (when (or (null since) (>= (cdr rating) since))
+               (if (eq (car rating) 'like)
+                   (puthash vid t youtube-music--liked-set)
+                 (remhash vid youtube-music--liked-set))))
+           youtube-music--pending-ratings)
+  (clrhash youtube-music--pending-ratings))
 
 (defun youtube-music--logged-in-flag (response)
   "Return \"0\", \"1\", or nil for RESPONSE's GFEEDBACK.logged_in field."
@@ -2071,37 +2199,41 @@ Songs view, which only lists catalog *songs* and silently drops
 every liked video (official music videos, uploads, live takes),
 so newly liked tracks appeared to be missing.")
 
+(defun youtube-music--fetch-liked (on-done)
+  "Fetch the liked-songs list and repopulate the liked set from it.
+Calls ON-DONE with the tracks, unless the list came back empty or
+the request was served as signed out."
+  (let ((started (float-time)))
+    (youtube-music--fetch-all-from-browse-id
+     youtube-music--liked-browse-id
+     (lambda (tracks)
+       (cond
+        ((eq tracks 'auth-failed) nil)
+        ((null tracks) (message "youtube-music: no liked songs"))
+        (t (youtube-music--populate-liked-set tracks started)
+           (funcall on-done tracks)))))))
+
 ;;;###autoload
 (defun youtube-music-refresh-liked-set ()
   "Fetch the user's liked-songs list (paginated) to refresh the liked set.
 This is what powers the thumbs-up indicator on tracks."
   (interactive)
   (message "youtube-music: refreshing liked set...")
-  (youtube-music--fetch-all-from-browse-id
-   youtube-music--liked-browse-id
+  (youtube-music--fetch-liked
    (lambda (tracks)
-     (cond
-      ((eq tracks 'auth-failed) nil)
-      ((null tracks) (message "youtube-music: no liked songs"))
-      (t (youtube-music--populate-liked-set tracks)
-         (youtube-music--rerender)
-         (message "youtube-music: refreshed liked set (%d entries)"
-                  (length tracks)))))))
+     (youtube-music--rerender)
+     (message "youtube-music: refreshed liked set (%d entries)"
+              (length tracks)))))
 
 ;;;###autoload
 (defun youtube-music-liked ()
   "Play your YouTube Music liked-songs list (all pages)."
   (interactive)
   (message "youtube-music: fetching liked songs...")
-  (youtube-music--fetch-all-from-browse-id
-   youtube-music--liked-browse-id
+  (youtube-music--fetch-liked
    (lambda (tracks)
-     (cond
-      ((eq tracks 'auth-failed) nil)
-      ((null tracks) (message "youtube-music: no liked songs"))
-      (t (youtube-music--populate-liked-set tracks)
-         (youtube-music--play-tracks tracks)
-         (message "youtube-music: queued %d tracks" (length tracks)))))))
+     (youtube-music--play-tracks tracks)
+     (message "youtube-music: queued %d tracks" (length tracks)))))
 
 ;;;###autoload
 (defun youtube-music-library-playlists ()
@@ -2273,6 +2405,8 @@ Otherwise, return whatever is currently playing."
 (defun youtube-music--update-rating-state (vid new-state)
   "Update liked-set and disliked-set for VID moving to NEW-STATE.
 NEW-STATE is one of `like', `dislike', `none'."
+  (puthash vid (cons (if (eq new-state 'like) 'like 'none) (float-time))
+           youtube-music--pending-ratings)
   (when youtube-music--liked-set
     (if (eq new-state 'like)
         (puthash vid t youtube-music--liked-set)
@@ -2302,19 +2436,19 @@ track at point in the queue, or the currently playing track."
 
 ;;;###autoload
 (defun youtube-music-like ()
-  "Thumbs-up the currently playing track."
+  "Thumbs-up the track at point, or the currently playing track."
   (interactive)
   (youtube-music--rate-track "like/like" "like" 'like))
 
 ;;;###autoload
 (defun youtube-music-dislike ()
-  "Thumbs-down the currently playing track."
+  "Thumbs-down the track at point, or the currently playing track."
   (interactive)
   (youtube-music--rate-track "like/dislike" "dislike" 'dislike))
 
 ;;;###autoload
 (defun youtube-music-unrate ()
-  "Clear thumbs-up/down for the currently playing track."
+  "Clear thumbs-up/down for the track at point, or the playing track."
   (interactive)
   (youtube-music--rate-track "like/removelike" "unrate" 'none))
 
@@ -2341,8 +2475,11 @@ emoji cannot be displayed in the current fontset.")
   "Return a propertized thumbs-up/down glyph for VID, or nil."
   (cond
    ((null vid) nil)
-   ((and youtube-music--liked-set
-         (gethash vid youtube-music--liked-set))
+   ((pcase (car (gethash vid youtube-music--pending-ratings))
+      ('like t)
+      ('none nil)
+      (_ (and youtube-music--liked-set
+              (gethash vid youtube-music--liked-set))))
     (propertize (youtube-music--glyph 'thumbs-up)
                 'face 'youtube-music-thumbs-up))
    ((gethash vid youtube-music--disliked-set)
@@ -2440,8 +2577,10 @@ of the buffer rather than in the menu header."
     ("n"   "Next track"     youtube-music-next         :transient t)
     ("p"   "Previous track" youtube-music-prev         :transient t)
     ("x"   "Stop"           youtube-music-stop         :transient t)]
-   [("f"   "Seek +5s"       youtube-music-seek-forward  :transient t)
-    ("b"   "Seek -5s"       youtube-music-seek-backward :transient t)]
+   [("f" youtube-music-seek-forward :transient t
+     :description (lambda () (format "Seek +%ds" youtube-music-seek-step)))
+    ("b" youtube-music-seek-backward :transient t
+     :description (lambda () (format "Seek -%ds" youtube-music-seek-step)))]
    [("+"   "Like"           youtube-music-like          :transient t)
     ("-"   "Dislike"        youtube-music-dislike       :transient t)
     ("="   "Unrate"         youtube-music-unrate        :transient t)]
@@ -2453,6 +2592,7 @@ of the buffer rather than in the menu header."
    [("g"        "       Refresh"                youtube-music-refresh)
     ("q"        "       Bury buffer"            quit-window)
     ("<return>" "Play track at point"           youtube-music-play-at-point)
+    ("."        "       Go to playing track"    youtube-music-goto-current)
     ("k"        "       Remove / stop at point" youtube-music-remove-at-point)]
    [("C-h m"    "       Show all key bindings"  describe-mode)]])
 

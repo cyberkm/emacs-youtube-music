@@ -74,15 +74,19 @@ That's it.
 | `l`       | Library — liked / playlists / home              |
 | `a`       | Log in / out                                    |
 | `+` / `-` | Like / dislike                                  |
+| `=`       | Remove like / dislike                           |
 | `z`       | Shuffle                                         |
 | `r`       | Cycle repeat                                    |
 | `R`       | Radio of similar tracks                         |
 | `u` / `e` | Play URL / enqueue URL                          |
 | `RET`     | Play the track at point                         |
+| `.`       | Jump to the playing track in the queue          |
 | `k`       | Remove from queue (or stop, on Now Playing)     |
 | `g` / `q` | Refresh / bury                                  |
 
-Press `?` to see them in a popup menu.
+Press `?` to see them in a popup menu. When the cursor rests on a
+queue entry or on Now Playing, the echo area shows what you can do
+with that track.
 
 ## Tips
 
